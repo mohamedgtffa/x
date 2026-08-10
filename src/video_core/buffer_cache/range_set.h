@@ -45,6 +45,15 @@ struct RangeSet {
         m_ranges_set.clear();
     }
 
+    /// Returns the enclosing range containing the address, or size 0 when absent.
+    std::pair<VAddr, size_t> GetContaining(VAddr addr) const {
+        const auto it = m_ranges_set.find(addr);
+        if (it == m_ranges_set.end()) {
+            return {addr, 0};
+        }
+        return {it->lower(), it->upper() - it->lower()};
+    }
+
     bool Contains(VAddr base_address, size_t size) const {
         const VAddr end_address = base_address + size;
         IntervalType interval{base_address, end_address};

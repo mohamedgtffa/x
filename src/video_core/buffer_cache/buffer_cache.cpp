@@ -79,7 +79,25 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size) {
 void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write) {
     liverpool->SendCommand<true>([this, device_addr, size, is_write] {
         Buffer& buffer = slot_buffers[FindBuffer(device_addr, size)];
-        DownloadBufferMemory<false>(buffer, device_addr, size, is_write);
+        // Faults arrive at page granularity while the GPU writes large contiguous
+        // ranges; servicing the whole enclosing range in one download spares the
+        // remaining pages their own blocking round trips.
+        VAddr dl_addr = device_addr;
+        u64 dl_size = size;
+        if (const auto [base, len] = gpu_modified_ranges.GetContaining(device_addr); len != 0) {
+            const VAddr buf_start = buffer.CpuAddr();
+            const VAddr buf_end = buf_start + buffer.SizeBytes();
+            const VAddr lo = std::max<VAddr>(base, buf_start);
+            const VAddr hi = std::min<VAddr>(base + len, buf_end);
+            if (hi > lo) {
+                dl_addr = lo;
+                dl_size = hi - lo;
+            }
+        }
+        DownloadBufferMemory<false>(buffer, dl_addr, dl_size, false);
+        if (is_write) {
+            memory_tracker->MarkRegionAsCpuModified(device_addr, size);
+        }
     });
 }
 
@@ -132,10 +150,11 @@ void BufferCache::DownloadBufferMemory(Buffer& buffer, VAddr device_addr, u64 si
             rb_downloads.fetch_add(1, std::memory_order_relaxed);
             rb_download_bytes.fetch_add(copy.size, std::memory_order_relaxed);
             if (memory_tracker->IsRegionCpuModified(copy_device_addr, copy.size)) {
-                // The guest wrote these bytes and they were never uploaded; this
-                // download is about to revert them to the stale device copy.
+                // The guest wrote these bytes and never uploaded them, so they are
+                // newer than the device copy; keep them.
                 rb_stomps.fetch_add(1, std::memory_order_relaxed);
                 rb_stomp_bytes.fetch_add(copy.size, std::memory_order_relaxed);
+                continue;
             }
             memory->TryWriteBacking(std::bit_cast<u8*>(copy_device_addr), download + dst_offset,
                                     copy.size);
@@ -155,7 +174,7 @@ void BufferCache::DownloadBufferMemory(Buffer& buffer, VAddr device_addr, u64 si
             const u64 st = rb_stomps.exchange(0);
             const u64 stb = rb_stomp_bytes.exchange(0);
             LOG_WARNING(Render,
-                        "RBDIAG downloads/s: {} ranges {} KB, cpu-dirty overwritten: {} "
+                        "RBDIAG downloads/s: {} ranges {} KB, cpu-dirty kept: {} "
                         "ranges {} KB",
                         dls, dlb >> 10, st, stb >> 10);
         }
