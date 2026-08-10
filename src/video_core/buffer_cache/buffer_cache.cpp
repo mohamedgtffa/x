@@ -4,6 +4,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <mutex>
+#include <string>
+#include <unordered_map>
 #include "common/alignment.h"
 #include "common/debug.h"
 #include "common/scope_exit.h"
@@ -76,7 +79,47 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size) {
         device_addr, size, [this, device_addr, size] { ReadMemory(device_addr, size, true); });
 }
 
+static void RecordFaultHistogram(VAddr addr, bool is_write) {
+    struct Bucket {
+        u32 reads;
+        u32 writes;
+    };
+    static std::mutex hist_mutex;
+    static std::unordered_map<VAddr, Bucket> hist;
+    static u64 last_emit_ns;
+
+    const VAddr bucket_addr = addr & ~0xFFFFULL;
+    std::scoped_lock lk{hist_mutex};
+    auto& bucket = hist[bucket_addr];
+    if (is_write) {
+        ++bucket.writes;
+    } else {
+        ++bucket.reads;
+    }
+
+    const u64 now =
+        static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count());
+    if (now - last_emit_ns < 1'000'000'000ULL) {
+        return;
+    }
+    last_emit_ns = now;
+
+    boost::container::small_vector<std::pair<VAddr, Bucket>, 64> sorted(hist.begin(), hist.end());
+    std::ranges::sort(sorted, [](const auto& a, const auto& b) {
+        return a.second.reads + a.second.writes > b.second.reads + b.second.writes;
+    });
+    std::string line;
+    const size_t top = std::min<size_t>(sorted.size(), 8);
+    for (size_t i = 0; i < top; ++i) {
+        line += fmt::format(" {:#x} r{} w{}", sorted[i].first, sorted[i].second.reads,
+                            sorted[i].second.writes);
+    }
+    LOG_WARNING(Render, "RBDIAG hot 64K regions/s ({} total):{}", hist.size(), line);
+    hist.clear();
+}
+
 void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write) {
+    RecordFaultHistogram(device_addr, is_write);
     liverpool->SendCommand<true>([this, device_addr, size, is_write] {
         Buffer& buffer = slot_buffers[FindBuffer(device_addr, size)];
         // The GPU marks thousands of small scattered ranges, so faults are serviced
