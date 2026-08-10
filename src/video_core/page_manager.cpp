@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+#include <chrono>
+
 #include <boost/container/small_vector.hpp>
 #include "common/assert.h"
 #include "common/debug.h"
@@ -208,13 +211,39 @@ struct PageManager::Impl {
     }
 
     static bool GuestFaultSignalHandler(void* context, void* fault_address) {
+        static std::atomic<u64> rb_write_faults{0};
+        static std::atomic<u64> rb_read_faults{0};
+        static std::atomic<u64> rb_handler_ns{0};
+        static std::atomic<u64> rb_last_emit_ns{0};
+
         const auto addr = reinterpret_cast<VAddr>(fault_address);
-        if (Common::IsWriteError(context)) {
-            return rasterizer->InvalidateMemory(addr, 8);
+        const bool is_write = Common::IsWriteError(context);
+        const u64 t0 =
+            static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count());
+
+        bool handled;
+        if (is_write) {
+            rb_write_faults.fetch_add(1, std::memory_order_relaxed);
+            handled = rasterizer->InvalidateMemory(addr, 8);
         } else {
-            return rasterizer->ReadMemory(addr, 8);
+            rb_read_faults.fetch_add(1, std::memory_order_relaxed);
+            handled = rasterizer->ReadMemory(addr, 8);
         }
-        return false;
+
+        const u64 t1 =
+            static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count());
+        rb_handler_ns.fetch_add(t1 - t0, std::memory_order_relaxed);
+
+        u64 last = rb_last_emit_ns.load(std::memory_order_relaxed);
+        if (t1 - last >= 1'000'000'000ULL &&
+            rb_last_emit_ns.compare_exchange_strong(last, t1)) {
+            const u64 writes = rb_write_faults.exchange(0);
+            const u64 reads = rb_read_faults.exchange(0);
+            const u64 ns = rb_handler_ns.exchange(0);
+            LOG_WARNING(Render, "RBDIAG faults/s: {} write, {} read, handler {} ms", writes,
+                        reads, ns / 1'000'000);
+        }
+        return handled;
     }
 #endif
 

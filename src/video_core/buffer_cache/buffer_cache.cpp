@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include "common/alignment.h"
 #include "common/debug.h"
 #include "common/scope_exit.h"
@@ -117,16 +119,45 @@ void BufferCache::DownloadBufferMemory(Buffer& buffer, VAddr device_addr, u64 si
     const auto cmdbuf = scheduler.CommandBuffer();
     cmdbuf.copyBuffer(buffer.buffer, download_buffer.Handle(), copies);
     const auto write_data = [&]() {
+        static std::atomic<u64> rb_downloads{0};
+        static std::atomic<u64> rb_download_bytes{0};
+        static std::atomic<u64> rb_stomps{0};
+        static std::atomic<u64> rb_stomp_bytes{0};
+        static std::atomic<u64> rb_last_emit_ns{0};
+
         auto* memory = Core::Memory::Instance();
         for (const auto& copy : copies) {
             const VAddr copy_device_addr = buffer.CpuAddr() + copy.srcOffset;
             const u64 dst_offset = copy.dstOffset - offset;
+            rb_downloads.fetch_add(1, std::memory_order_relaxed);
+            rb_download_bytes.fetch_add(copy.size, std::memory_order_relaxed);
+            if (memory_tracker->IsRegionCpuModified(copy_device_addr, copy.size)) {
+                // The guest wrote these bytes and they were never uploaded; this
+                // download is about to revert them to the stale device copy.
+                rb_stomps.fetch_add(1, std::memory_order_relaxed);
+                rb_stomp_bytes.fetch_add(copy.size, std::memory_order_relaxed);
+            }
             memory->TryWriteBacking(std::bit_cast<u8*>(copy_device_addr), download + dst_offset,
                                     copy.size);
         }
         memory_tracker->UnmarkRegionAsGpuModified(device_addr, size);
         if (is_write) {
             memory_tracker->MarkRegionAsCpuModified(device_addr, size);
+        }
+
+        const u64 now =
+            static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count());
+        u64 last = rb_last_emit_ns.load(std::memory_order_relaxed);
+        if (now - last >= 1'000'000'000ULL &&
+            rb_last_emit_ns.compare_exchange_strong(last, now)) {
+            const u64 dls = rb_downloads.exchange(0);
+            const u64 dlb = rb_download_bytes.exchange(0);
+            const u64 st = rb_stomps.exchange(0);
+            const u64 stb = rb_stomp_bytes.exchange(0);
+            LOG_WARNING(Render,
+                        "RBDIAG downloads/s: {} ranges {} KB, cpu-dirty overwritten: {} "
+                        "ranges {} KB",
+                        dls, dlb >> 10, st, stb >> 10);
         }
     };
     if constexpr (async) {
