@@ -224,7 +224,7 @@ struct PageManager::Impl {
         bool handled;
         if (is_write) {
             rb_write_faults.fetch_add(1, std::memory_order_relaxed);
-            handled = rasterizer->InvalidateMemory(addr, 8);
+            handled = rasterizer->InvalidateMemoryFromFault(addr);
         } else {
             rb_read_faults.fetch_add(1, std::memory_order_relaxed);
             handled = rasterizer->ReadMemory(addr, 8);

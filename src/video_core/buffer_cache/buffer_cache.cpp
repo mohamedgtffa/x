@@ -79,22 +79,15 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size) {
 void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write) {
     liverpool->SendCommand<true>([this, device_addr, size, is_write] {
         Buffer& buffer = slot_buffers[FindBuffer(device_addr, size)];
-        // Faults arrive at page granularity while the GPU writes large contiguous
-        // ranges; servicing the whole enclosing range in one download spares the
-        // remaining pages their own blocking round trips.
-        VAddr dl_addr = device_addr;
-        u64 dl_size = size;
-        if (const auto [base, len] = gpu_modified_ranges.GetContaining(device_addr); len != 0) {
-            const VAddr buf_start = buffer.CpuAddr();
-            const VAddr buf_end = buf_start + buffer.SizeBytes();
-            const VAddr lo = std::max<VAddr>(base, buf_start);
-            const VAddr hi = std::min<VAddr>(base + len, buf_end);
-            if (hi > lo) {
-                dl_addr = lo;
-                dl_size = hi - lo;
-            }
-        }
-        DownloadBufferMemory<false>(buffer, dl_addr, dl_size, false);
+        // The GPU marks thousands of small scattered ranges, so faults are serviced
+        // per 64K window: one batched download collects every modified island inside
+        // it and unprotects all of its pages at once.
+        constexpr u64 WindowSize = 64_KB;
+        const VAddr buf_start = buffer.CpuAddr();
+        const VAddr buf_end = buf_start + buffer.SizeBytes();
+        const VAddr lo = std::max<VAddr>(Common::AlignDown(device_addr, WindowSize), buf_start);
+        const VAddr hi = std::min<VAddr>(lo + WindowSize, buf_end);
+        DownloadBufferMemory<false>(buffer, lo, hi - lo, false);
         if (is_write) {
             memory_tracker->MarkRegionAsCpuModified(device_addr, size);
         }
