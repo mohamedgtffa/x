@@ -1083,7 +1083,7 @@ bool Rasterizer::InvalidateMemoryFromFault(VAddr addr) {
     // guest writes, but only over windows with no GPU-modified content: widened
     // CPU-dirty tracking over live GPU data would schedule stale uploads on top
     // of it.
-    constexpr u64 WindowSize = 64_KB;
+    constexpr u64 WindowSize = 256_KB;
     const VAddr window = Common::AlignDown(addr, WindowSize);
     if (IsMapped(window, WindowSize) && !buffer_cache.IsRegionGpuModified(window, WindowSize) &&
         !texture_cache.IsRegionGpuModified(window, WindowSize)) {
