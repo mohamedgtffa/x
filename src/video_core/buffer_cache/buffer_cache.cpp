@@ -82,7 +82,7 @@ void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write) {
         // The GPU marks thousands of small scattered ranges, so faults are serviced
         // per 64K window: one batched download collects every modified island inside
         // it and unprotects all of its pages at once.
-        constexpr u64 WindowSize = 1_MB;
+        constexpr u64 WindowSize = 256_KB;
         const VAddr buf_start = buffer.CpuAddr();
         const VAddr buf_end = buf_start + buffer.SizeBytes();
         const VAddr lo = std::max<VAddr>(Common::AlignDown(device_addr, WindowSize), buf_start);
