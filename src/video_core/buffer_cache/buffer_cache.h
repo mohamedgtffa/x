@@ -3,9 +3,6 @@
 
 #pragma once
 
-#include <mutex>
-#include <unordered_map>
-
 #include <boost/container/small_vector.hpp>
 #include "common/lru_cache.h"
 #include "common/slot_vector.h"
@@ -108,12 +105,6 @@ public:
 
     /// Invalidates any buffer in the logical page range.
     void InvalidateMemory(VAddr device_addr, u64 size);
-
-    /// Downloads recurrently fault-serviced regions in one batch at submit time.
-    void CommitPendingDownloads();
-
-    /// Tracks fault-serviced regions and promotes recurrent ones to submit-time service.
-    void RecordFaultHistogram(VAddr addr);
 
     /// Flushes any GPU modified buffer in the logical page range back to CPU memory.
     void ReadMemory(VAddr device_addr, u64 size, bool is_write = false);
@@ -228,10 +219,6 @@ private:
     u64 gc_tick = 0;
     Common::LeastRecentlyUsedCache<BufferId, u64> lru_cache;
     RangeSet gpu_modified_ranges;
-    std::mutex fault_hist_mutex;
-    std::unordered_map<VAddr, u32> fault_hist;
-    std::unordered_map<VAddr, u64> hot_regions;
-    u64 fault_hist_epoch = 0;
     SplitRangeMap<BufferId> buffer_ranges;
     PageTable page_table;
 };

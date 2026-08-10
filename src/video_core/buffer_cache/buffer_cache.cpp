@@ -79,14 +79,23 @@ void BufferCache::InvalidateMemory(VAddr device_addr, u64 size) {
         device_addr, size, [this, device_addr, size] { ReadMemory(device_addr, size, true); });
 }
 
-void BufferCache::RecordFaultHistogram(VAddr addr) {
-    constexpr u32 PromoteHitsPerSecond = 4;
-    constexpr u64 DemoteAfterEpochs = 4;
-
-    const VAddr bucket = addr & ~0xFFFFULL;
+static void RecordFaultHistogram(VAddr addr, bool is_write) {
+    struct Bucket {
+        u32 reads;
+        u32 writes;
+    };
+    static std::mutex hist_mutex;
+    static std::unordered_map<VAddr, Bucket> hist;
     static u64 last_emit_ns;
-    std::scoped_lock lk{fault_hist_mutex};
-    ++fault_hist[bucket];
+
+    const VAddr bucket_addr = addr & ~0xFFFFULL;
+    std::scoped_lock lk{hist_mutex};
+    auto& bucket = hist[bucket_addr];
+    if (is_write) {
+        ++bucket.writes;
+    } else {
+        ++bucket.reads;
+    }
 
     const u64 now =
         static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count());
@@ -94,104 +103,23 @@ void BufferCache::RecordFaultHistogram(VAddr addr) {
         return;
     }
     last_emit_ns = now;
-    ++fault_hist_epoch;
 
-    boost::container::small_vector<std::pair<VAddr, u32>, 64> sorted(fault_hist.begin(),
-                                                                     fault_hist.end());
-    std::ranges::sort(sorted, [](const auto& a, const auto& b) { return a.second > b.second; });
+    boost::container::small_vector<std::pair<VAddr, Bucket>, 64> sorted(hist.begin(), hist.end());
+    std::ranges::sort(sorted, [](const auto& a, const auto& b) {
+        return a.second.reads + a.second.writes > b.second.reads + b.second.writes;
+    });
     std::string line;
     const size_t top = std::min<size_t>(sorted.size(), 8);
     for (size_t i = 0; i < top; ++i) {
-        line += fmt::format(" {:#x} x{}", sorted[i].first, sorted[i].second);
+        line += fmt::format(" {:#x} r{} w{}", sorted[i].first, sorted[i].second.reads,
+                            sorted[i].second.writes);
     }
-    LOG_WARNING(Render, "RBDIAG hot 64K regions/s ({} total, {} promoted):{}", fault_hist.size(),
-                hot_regions.size(), line);
-
-    for (const auto& [region, hits] : fault_hist) {
-        if (hits >= PromoteHitsPerSecond) {
-            hot_regions[region] = fault_hist_epoch;
-        }
-    }
-    std::erase_if(hot_regions, [&](const auto& entry) {
-        return fault_hist_epoch - entry.second > DemoteAfterEpochs;
-    });
-    fault_hist.clear();
-}
-
-void BufferCache::CommitPendingDownloads() {
-    // Regions that keep taking fault service are downloaded in one batch at
-    // submit time instead, so next frame's accesses find them already clean.
-    // Everything completes synchronously; one round trip covers the batch.
-    struct Pending {
-        VAddr addr;
-        u64 size;
-        u8* staging;
-    };
-    boost::container::small_vector<Pending, 64> pending;
-    {
-        std::scoped_lock lk{fault_hist_mutex};
-        if (hot_regions.empty()) {
-            return;
-        }
-        for (const auto& [region, epoch] : hot_regions) {
-            gpu_modified_ranges.ForEachInRange(region, 0x10000, [&](VAddr base, VAddr end) {
-                if (IsRegionRegistered(base, end - base)) {
-                    pending.emplace_back(Pending{base, end - base, nullptr});
-                }
-            });
-        }
-    }
-    if (pending.empty()) {
-        return;
-    }
-
-    scheduler.EndRendering();
-    const auto cmdbuf = scheduler.CommandBuffer();
-    u64 total = 0;
-    for (auto& item : pending) {
-        Buffer& buffer = slot_buffers[FindBuffer(item.addr, static_cast<u32>(item.size))];
-        const auto [staging, offset] = download_buffer.Map(item.size);
-        if (!staging) {
-            item.size = 0;
-            continue;
-        }
-        download_buffer.Commit();
-        item.staging = staging;
-        const vk::BufferCopy copy = {
-            .srcOffset = buffer.Offset(item.addr),
-            .dstOffset = offset,
-            .size = item.size,
-        };
-        cmdbuf.copyBuffer(buffer.buffer, download_buffer.Handle(), copy);
-        gpu_modified_ranges.Subtract(item.addr, item.size);
-        total += item.size;
-    }
-    scheduler.Finish();
-
-    auto* memory = Core::Memory::Instance();
-    for (const auto& item : pending) {
-        if (item.size == 0) {
-            continue;
-        }
-        if (!memory_tracker->IsRegionCpuModified(item.addr, item.size)) {
-            memory->TryWriteBacking(std::bit_cast<u8*>(item.addr), item.staging, item.size);
-        }
-        memory_tracker->UnmarkRegionAsGpuModified(item.addr, item.size);
-    }
-
-    static std::atomic<u64> rb_eager_bytes{0};
-    static std::atomic<u64> rb_last_emit_ns{0};
-    rb_eager_bytes.fetch_add(total, std::memory_order_relaxed);
-    const u64 now =
-        static_cast<u64>(std::chrono::steady_clock::now().time_since_epoch().count());
-    u64 last = rb_last_emit_ns.load(std::memory_order_relaxed);
-    if (now - last >= 1'000'000'000ULL && rb_last_emit_ns.compare_exchange_strong(last, now)) {
-        LOG_WARNING(Render, "RBDIAG hotset/s: {} KB", rb_eager_bytes.exchange(0) >> 10);
-    }
+    LOG_WARNING(Render, "RBDIAG hot 64K regions/s ({} total):{}", hist.size(), line);
+    hist.clear();
 }
 
 void BufferCache::ReadMemory(VAddr device_addr, u64 size, bool is_write) {
-    RecordFaultHistogram(device_addr);
+    RecordFaultHistogram(device_addr, is_write);
     liverpool->SendCommand<true>([this, device_addr, size, is_write] {
         Buffer& buffer = slot_buffers[FindBuffer(device_addr, size)];
         // The GPU marks thousands of small scattered ranges, so faults are serviced
