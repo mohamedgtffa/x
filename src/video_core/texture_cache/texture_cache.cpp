@@ -62,6 +62,18 @@ TextureCache::~TextureCache() = default;
 
 void TextureCache::ProcessDownloadImages() {
     std::unique_lock lk{download_images_mutex};
+    // Diagnosis: image writebacks suspended to test whether they drive the
+    // residual per-frame flicker under precise readbacks.
+    if (!download_images.empty()) {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LOG_WARNING(Render, "RBDIAG image writebacks suspended ({} pending)",
+                        download_images.size());
+        }
+        download_images.clear();
+        return;
+    }
     for (const ImageId image_id : download_images) {
         DownloadImageMemory(image_id, true);
     }
