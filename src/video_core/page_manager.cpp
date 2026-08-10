@@ -60,7 +60,12 @@ struct PageManager::Impl {
         }
 
         Core::MemoryPermission Perms() const noexcept {
-            return ReadPerm() | WritePerm();
+            // A page can be cpu-dirty and gpu-modified at once when a widened
+            // invalidation preceded a gpu write; write-only protection is not
+            // expressible, so such pages fault on any access and both paths
+            // resolve through the download, which keeps the newer cpu bytes.
+            const auto perms = ReadPerm() | WritePerm();
+            return perms == Core::MemoryPermission::Write ? Core::MemoryPermission::None : perms;
         }
 
         template <s32 delta, bool is_read>
