@@ -1,6 +1,8 @@
 // SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <limits>
+
 #include <xxhash.h>
 
 #include "common/assert.h"
@@ -55,7 +57,11 @@ TextureCache::TextureCache(const Vulkan::Instance& instance_, Vulkan::Scheduler&
     critical_gc_memory = static_cast<u64>(
         std::max<u64>(std::min(device_local_memory - min_vacancy_critical, min_spacing_critical),
                       DEFAULT_CRITICAL_GC_MEMORY));
-    trigger_gc_memory = static_cast<u64>((device_local_memory - mem_threshold) / 2);
+    // GC neutralized for diagnosis: the formula lands pathologically low on
+    // mid-size VRAM (1.5GB effective on an 11GB card), so heavy scenes sit
+    // permanently above it and evict continuously; continuous eviction is the
+    // suspected driver of hardware-exclusive flicker. [DIAG]
+    trigger_gc_memory = std::numeric_limits<u64>::max();
 }
 
 TextureCache::~TextureCache() = default;
